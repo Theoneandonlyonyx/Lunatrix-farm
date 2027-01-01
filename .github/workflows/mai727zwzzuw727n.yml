@@ -1,0 +1,186 @@
+name: Build Funky Farm probe APK
+on:
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reassemble APK and write probe sources
+        run: |
+          set -euxo pipefail
+          mkdir -p build/src/com/lunatrix/funky_farm/diagnostics build/dex output
+
+          python3 - <<'PY'
+          import lzma, re
+          from pathlib import Path
+
+          parts = sorted(Path('.').glob('*.part*'), key=lambda p: int(re.search(r'(\d+)$', p.name).group(1)))
+          if parts:
+              raw = lzma.decompress(b''.join(p.read_bytes() for p in parts))
+          else:
+              xz = next(Path('.').glob('*.xz'), None)
+              raw = lzma.decompress(xz.read_bytes()) if xz else next(Path('.').glob('*.apk')).read_bytes()
+          Path('build/orig.apk').write_bytes(raw)
+          PY
+
+          cat <<'EOF' > build/probe.cpp
+          #include <jni.h>
+          #include <android/log.h>
+          #include <signal.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <cstring>
+          #include <cstdint>
+          #include <cstdlib>
+          #include <dlfcn.h>
+          #include <unwind.h>
+
+          static char g_log[512] = {0};
+          static struct sigaction g_old[NSIG];
+
+          static void wstr(int fd, const char* s) {
+            if (fd >= 0 && s) (void)write(fd, s, strlen(s));
+          }
+          static void whex(int fd, uintptr_t v) {
+            char b[2 + sizeof(uintptr_t) * 2] = {'0', 'x'};
+            for (int i = sizeof(uintptr_t) * 2 - 1; i >= 0; --i, v >>= 4)
+              b[2 + i] = "0123456789abcdef"[v & 0xF];
+            if (fd >= 0) (void)write(fd, b, sizeof(b));
+          }
+          struct Bt { uintptr_t f[48]; size_t n; };
+          static _Unwind_Reason_Code uw(struct _Unwind_Context* c, void* a) {
+            auto* b = static_cast<Bt*>(a);
+            uintptr_t ip = _Unwind_GetIP(c);
+            if (ip && b->n < 48) b->f[b->n++] = ip;
+            return b->n < 48 ? _URC_NO_REASON : _URC_END_OF_STACK;
+          }
+          static void on_sig(int sig, siginfo_t* info, void*) {
+            int fd = g_log[0] ? open(g_log, O_CREAT | O_WRONLY | O_APPEND, 0644) : -1;
+            wstr(fd, "\n=== NATIVE CRASH ===\nsig="); whex(fd, sig);
+            if (info) { wstr(fd, " addr="); whex(fd, (uintptr_t)info->si_addr); }
+            wstr(fd, "\n");
+            Bt bt{{}, 0};
+            _Unwind_Backtrace(uw, &bt);
+            for (size_t i = 0; i < bt.n; ++i) {
+              Dl_info d{};
+              whex(fd, bt.f[i]);
+              if (dladdr((void*)bt.f[i], &d)) {
+                wstr(fd, " (+"); whex(fd, bt.f[i] - (uintptr_t)d.dli_fbase); wstr(fd, ") ");
+                if (d.dli_fname) wstr(fd, d.dli_fname);
+                if (d.dli_sname) { wstr(fd, " "); wstr(fd, d.dli_sname); }
+              }
+              wstr(fd, "\n");
+            }
+            if (fd >= 0) { fsync(fd); close(fd); }
+            __android_log_print(ANDROID_LOG_ERROR, "FunkyFarmProbe", "Crash sig=%d addr=%p", sig, info ? info->si_addr : nullptr);
+            sigaction(sig, &g_old[sig], nullptr);
+            raise(sig);
+          }
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_lunatrix_funky_1farm_diagnostics_CrashDiagnosticsApplication_initNativeProbe(JNIEnv* env, jclass, jstring path) {
+            if (path) {
+              const char* s = env->GetStringUTFChars(path, nullptr);
+              if (s) { strncpy(g_log, s, sizeof(g_log) - 1); env->ReleaseStringUTFChars(path, s); }
+            }
+            stack_t ss{malloc(SIGSTKSZ), 0, SIGSTKSZ};
+            if (ss.ss_sp) sigaltstack(&ss, nullptr);
+            struct sigaction sa{};
+            sa.sa_sigaction = on_sig;
+            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+            for (int s : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP}) sigaction(s, &sa, &g_old[s]);
+          }
+          EOF
+
+          cat <<'EOF' > build/src/com/lunatrix/funky_farm/diagnostics/CrashDiagnosticsApplication.java
+          package com.lunatrix.funky_farm.diagnostics;
+          import android.app.Application;
+          import android.os.Build;
+          import android.util.Log;
+          import java.io.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class CrashDiagnosticsApplication extends Application {
+            private File logFile;
+            private static native void initNativeProbe(String path);
+
+            @Override public void onCreate() {
+              File dir = new File(getExternalFilesDir(null) != null ? getExternalFilesDir(null) : getFilesDir(), "probe_logs");
+              dir.mkdirs();
+              logFile = new File(dir, "probe_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".log");
+              final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+              Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                StringWriter sw = new StringWriter();
+                e.printStackTrace(new PrintWriter(sw));
+                log("JAVA CRASH [" + t.getName() + "]:\n" + sw);
+                if (prev != null) prev.uncaughtException(t, e);
+              });
+              log("Start SDK=" + Build.VERSION.SDK_INT + " ABIs=" + Arrays.toString(Build.SUPPORTED_ABIS));
+              try {
+                System.loadLibrary("funkyfarm_probe");
+                initNativeProbe(logFile.getAbsolutePath());
+                log("Native probe active.");
+              } catch (Throwable t) {
+                log("Native probe load failed: " + t);
+              }
+              super.onCreate();
+            }
+
+            private synchronized void log(String msg) {
+              Log.i("FunkyFarmProbe", msg);
+              try (PrintWriter pw = new PrintWriter(new FileWriter(logFile, true))) {
+                pw.println("[" + new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date()) + "] " + msg);
+              } catch (Throwable ignored) {}
+            }
+          }
+          EOF
+
+      - name: Patch, build, and sign APK
+        run: |
+          set -euxo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK="$(ls -d "$SDK/ndk/"* | tail -n1)"
+          BT="$(ls -d "$SDK/build-tools/"* | tail -n1)"
+          AJAR="$(ls "$SDK/platforms/"*/android.jar | tail -n1)"
+
+          curl -fsSL https://github.com -o build/apktool.jar
+          java -jar build/apktool.jar d -f -s build/orig.apk -o build/decoded
+
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path('build/decoded/AndroidManifest.xml')
+          t = p.read_text()
+          m = re.search(r'<application\b[^>]*>', t)
+          tag = m.group(0)
+          cls = 'com.lunatrix.funky_farm.diagnostics.CrashDiagnosticsApplication'
+          if 'android:name=' in tag and cls not in tag:
+              raise SystemExit(f'Existing Application class found: {tag}')
+          if 'android:name=' not in tag:
+              tag = tag[:-1] + f' android:name="{cls}">'
+          tag = re.sub(r'\bandroid:extractNativeLibs="[^"]*"', '', tag)[:-1] + ' android:extractNativeLibs="true">'
+          p.write_text(t[:m.start()] + tag + t[m.end():])
+          PY
+
+          mkdir -p build/decoded/lib/arm64-v8a
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang++" \
+            -O2 -shared -fPIC build/probe.cpp -o build/decoded/lib/arm64-v8a/libfunkyfarm_probe.so -llog -ldl
+
+          javac -source 8 -target 8 -cp "$AJAR" -d build/classes build/src/com/lunatrix/funky_farm/diagnostics/CrashDiagnosticsApplication.java
+          "$BT/d8" --min-api 23 --lib "$AJAR" --output build/dex build/classes/com/lunatrix/funky_farm/diagnostics/*.class
+
+          NEXT=$(( $(ls build/decoded/classes*.dex | sed -E 's/.*classes([0-9]*)\.dex/\1/;s/^$/1/' | sort -n | tail -n1) + 1 ))
+          cp build/dex/classes.dex "build/decoded/classes${NEXT}.dex"
+
+          java -jar build/apktool.jar b build/decoded -o build/unsigned.apk
+          "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+          keytool -genkeypair -noprompt -keystore build/key.jks -storepass changeit -keypass changeit -alias test -dname 'CN=Test' -keyalg RSA -keysize 2048 -validity 9999
+          "$BT/apksigner" sign --ks build/key.jks --ks-pass pass:changeit --out output/FunkyFarm-Probe.apk build/aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FunkyFarm-Probe-APK
+          path: output/FunkyFarm-Probe.apk
