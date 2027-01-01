@@ -1,0 +1,431 @@
+name: Build Funky Farm probe APK
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build-probe:
+    name: Discover, inspect, rebuild, and sign APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install host dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xz-utils unzip zip cmake ninja-build curl python3
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euxo pipefail
+          SDK="$ANDROID_HOME"
+          TOOLS="$SDK/cmdline-tools/latest"
+          mkdir -p "$SDK/cmdline-tools" /tmp/android-cmdline-tools
+
+          curl --fail --location --retry 5 --retry-all-errors \
+            https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip \
+            --output /tmp/android-cmdline-tools.zip
+          unzip -q /tmp/android-cmdline-tools.zip -d /tmp/android-cmdline-tools
+          test -x /tmp/android-cmdline-tools/cmdline-tools/bin/sdkmanager
+          rm -rf "$TOOLS"
+          mv /tmp/android-cmdline-tools/cmdline-tools "$TOOLS"
+
+          SDKMANAGER="$TOOLS/bin/sdkmanager"
+          export PATH="$TOOLS/bin:$PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+          "$SDKMANAGER" --version
+
+          # sdkmanager prompts for licenses; ignore yes(1)'s expected SIGPIPE.
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses
+          set -o pipefail
+
+          "$SDKMANAGER" --sdk_root="$SDK" --install \
+            'platform-tools' \
+            'platforms;android-35' \
+            'build-tools;35.0.0' \
+            'ndk;27.2.12479018'
+
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+          test -x "$SDK/build-tools/35.0.0/d8"
+          test -x "$SDK/build-tools/35.0.0/zipalign"
+          test -x "$SDK/build-tools/35.0.0/apksigner"
+          test -f "$SDK/platforms/android-35/android.jar"
+          test -f "$SDK/ndk/27.2.12479018/build/cmake/android.toolchain.cmake"
+          echo 'Android SDK installation verified.'
+
+      - name: Find newest uploaded game APK and patch sources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p build/input build/patchkit output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import lzma
+          import re
+          import shutil
+          import subprocess
+          import zipfile
+
+          ROOT = Path('.').resolve()
+          EXCLUDED = {'.git', '.github', 'build', 'output'}
+
+          def included(path):
+              rel = path.relative_to(ROOT)
+              return path.is_file() and not any(part in EXCLUDED for part in rel.parts)
+
+          files = [p for p in ROOT.rglob('*') if included(p)]
+
+          def commit_time(path):
+              try:
+                  value = subprocess.check_output(
+                      ['git', 'log', '-1', '--format=%ct', '--', str(path.relative_to(ROOT))],
+                      cwd=ROOT, text=True, stderr=subprocess.DEVNULL
+                  ).strip()
+                  return int(value or 0)
+              except Exception:
+                  return 0
+
+          def is_apk_zip(path):
+              try:
+                  with zipfile.ZipFile(path) as z:
+                      names = set(z.namelist())
+                      return 'AndroidManifest.xml' in names and 'classes.dex' in names
+              except (OSError, zipfile.BadZipFile):
+                  return False
+
+          candidates = []
+          for path in files:
+              try:
+                  with path.open('rb') as f:
+                      magic = f.read(8)
+              except OSError:
+                  continue
+
+              if magic.startswith(b'PK') and is_apk_zip(path):
+                  candidates.append((commit_time(path), 4, 'apk', path))
+              elif (magic.startswith(b'\xfd7zXZ\x00')
+                    and not re.search(r'(?:\.part|[._-])\d+$', path.name, re.IGNORECASE)):
+                  candidates.append((commit_time(path), 3, 'xz', path))
+              elif magic.startswith(b'PK'):
+                  try:
+                      with zipfile.ZipFile(path) as z:
+                          members = [n for n in z.namelist() if n.lower().endswith('.apk')]
+                          if members:
+                              candidates.append((commit_time(path), 1, 'zip', (path, members)))
+                  except (OSError, zipfile.BadZipFile):
+                      pass
+
+          # Recognize split files with any base name, e.g. upload.part00,
+          # upload.001, upload-01, or upload_01. Numbering must be contiguous.
+          groups = {}
+          for path in files:
+              match = re.match(r'^(.*?)(?:\.part|[._-])(\d+)$', path.name, re.IGNORECASE)
+              if match:
+                  key = (path.parent, match.group(1))
+                  groups.setdefault(key, []).append((int(match.group(2)), path))
+
+          for key, parts in groups.items():
+              parts.sort(key=lambda item: item[0])
+              numbers = [number for number, _ in parts]
+              if len(parts) < 2:
+                  continue
+              if numbers != list(range(numbers[0], numbers[-1] + 1)):
+                  continue
+              if numbers[0] not in (0, 1):
+                  continue
+              latest = max(commit_time(path) for _, path in parts)
+              candidates.append((latest, 2, 'parts', parts))
+
+          if not candidates:
+              raise SystemExit(
+                  'No APK, XZ archive, split archive, or ZIP containing an APK was found. '
+                  'Files must be committed to this repository before running the workflow.'
+              )
+
+          candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+          errors = []
+
+          for timestamp, priority, kind, payload in candidates:
+              try:
+                  out = ROOT / 'build/input/original.apk'
+                  if out.exists():
+                      out.unlink()
+
+                  if kind == 'apk':
+                      shutil.copy2(payload, out)
+                      description = str(payload.relative_to(ROOT))
+                  elif kind == 'xz':
+                      description = str(payload.relative_to(ROOT))
+                      with lzma.open(payload, 'rb') as src, out.open('wb') as dst:
+                          shutil.copyfileobj(src, dst)
+                  elif kind == 'parts':
+                      description = ' + '.join(str(p.relative_to(ROOT)) for _, p in payload)
+                      with (ROOT / 'build/input/reassembled-upload.xz').open('wb') as dst:
+                          for _, part in payload:
+                              with part.open('rb') as src:
+                                  shutil.copyfileobj(src, dst)
+                      with lzma.open(ROOT / 'build/input/reassembled-upload.xz', 'rb') as src, out.open('wb') as dst:
+                          shutil.copyfileobj(src, dst)
+                  elif kind == 'zip':
+                      archive, members = payload
+                      with zipfile.ZipFile(archive) as z:
+                          valid = []
+                          for member in members:
+                              info = z.getinfo(member)
+                              valid.append((info.file_size, member))
+                          _, member = max(valid)
+                          with z.open(member) as src, out.open('wb') as dst:
+                              shutil.copyfileobj(src, dst)
+                      description = f'{archive.relative_to(ROOT)}::{member}'
+                  else:
+                      continue
+
+                  if not is_apk_zip(out):
+                      raise ValueError('Selected file did not decompress to a valid APK structure.')
+                  with zipfile.ZipFile(out) as z:
+                      bad = z.testzip()
+                      if bad:
+                          raise ValueError(f'Corrupt APK ZIP member: {bad}')
+
+                  print(f'Selected newest valid upload: {description}')
+                  print(f'Commit timestamp: {timestamp}')
+                  print(f'APK size: {out.stat().st_size:,} bytes')
+                  break
+              except Exception as exc:
+                  errors.append(f'{kind}: {exc}')
+                  print(f'Candidate rejected: {kind}: {exc}')
+                  out = ROOT / 'build/input/original.apk'
+                  if out.exists():
+                      out.unlink()
+          else:
+              raise SystemExit('No candidate produced a valid APK. ' + ' | '.join(errors))
+
+          # Locate patch sources without requiring a particular ZIP/folder name.
+          cpp_files = [p for p in files if p.name == 'funkyfarm_probe.cpp']
+          java_files = [p for p in files if p.name == 'CrashDiagnosticsApplication.java']
+
+          if not cpp_files or not java_files:
+              patch_zips = []
+              for path in files:
+                  if path.suffix.lower() != '.zip':
+                      continue
+                  try:
+                      with zipfile.ZipFile(path) as z:
+                          names = z.namelist()
+                          if (any(n.endswith('/funkyfarm_probe.cpp') for n in names)
+                              and any(n.endswith('/CrashDiagnosticsApplication.java') for n in names)):
+                              patch_zips.append((commit_time(path), path))
+                  except (OSError, zipfile.BadZipFile):
+                      pass
+              if not patch_zips:
+                  raise SystemExit(
+                      'Could not find the probe source files. Upload the patch-kit ZIP '
+                      'or its extracted source folder to the repository.'
+                  )
+              _, patch_zip = max(patch_zips)
+              print(f'Extracting patch sources from {patch_zip.relative_to(ROOT)}')
+              with zipfile.ZipFile(patch_zip) as z:
+                  z.extractall(ROOT / 'build/patchkit')
+              search_root = ROOT / 'build/patchkit'
+              cpp_files = list(search_root.rglob('funkyfarm_probe.cpp'))
+              java_files = list(search_root.rglob('CrashDiagnosticsApplication.java'))
+
+          if len(cpp_files) != 1 or len(java_files) != 1:
+              raise SystemExit(
+                  f'Expected one native probe and one Java diagnostics source; '
+                  f'found {len(cpp_files)} and {len(java_files)}.'
+              )
+
+          envfile = Path(__import__('os').environ['GITHUB_ENV'])
+          with envfile.open('a') as f:
+              f.write(f'PROBE_CPP_DIR={cpp_files[0].parent}\n')
+              f.write(f'DIAGNOSTICS_JAVA={java_files[0]}\n')
+
+          print('Patch source files found.')
+          PY
+
+      - name: Download and verify Apktool 3.1.0
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl --fail --location --retry 5 --retry-all-errors \
+            https://github.com/iBotPeaches/Apktool/releases/download/v3.1.0/apktool_3.1.0.jar \
+            --output build/apktool.jar
+          echo '3f842b204c9f4a6ace43bf6faa67edb7d2b2f816b62c64242332d87554864713  build/apktool.jar' | sha256sum --check
+          java -jar build/apktool.jar --version
+
+      - name: Decode original APK while preserving DEX files
+        shell: bash
+        run: |
+          set -euxo pipefail
+          java -jar build/apktool.jar d -f -s build/input/original.apk -o build/decoded
+          test -f build/decoded/AndroidManifest.xml
+          for dex in build/decoded/classes*.dex; do test -s "$dex"; done
+
+      - name: Add diagnostics Application to manifest
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path('build/decoded/AndroidManifest.xml')
+          text = path.read_text(encoding='utf-8')
+          matches = list(re.finditer(r'<application\b[^>]*>', text, flags=re.DOTALL))
+          if len(matches) != 1:
+              raise SystemExit(f'Expected exactly one application element, found {len(matches)}')
+
+          match = matches[0]
+          tag = match.group(0)
+          wanted = 'com.lunatrix.funky_farm.diagnostics.CrashDiagnosticsApplication'
+          current = re.search(r'\bandroid:name\s*=\s*["\']([^"\']+)["\']', tag)
+
+          if current:
+              if current.group(1) != wanted:
+                  raise SystemExit(
+                      'The original APK already declares a custom Application class '
+                      f'({current.group(1)}). This build will not overwrite it.'
+                  )
+          else:
+              replacement = tag[:-1] + f' android:name="{wanted}">'
+              text = text[:match.start()] + replacement + text[match.end():]
+              path.write_text(text, encoding='utf-8')
+
+          print('Diagnostics Application configured.')
+          PY
+
+      - name: Compile ARM64 native probe
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake -S "$PROBE_CPP_DIR" -B build/native -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-23 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/native --config Release
+          LIBRARY="$(find build/native -type f -name 'libfunkyfarm_probe.so' -print -quit)"
+          test -n "$LIBRARY"
+          test -s "$LIBRARY"
+          mkdir -p build/native-output
+          cp "$LIBRARY" build/native-output/libfunkyfarm_probe.so
+
+      - name: Compile Java diagnostics into an additional DEX
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p build/java-classes build/new-dex
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          D8="$ANDROID_HOME/build-tools/35.0.0/d8"
+
+          javac -source 8 -target 8 -classpath "$ANDROID_JAR" \
+            -d build/java-classes "$DIAGNOSTICS_JAVA"
+
+          mapfile -t CLASS_FILES < <(find build/java-classes -name '*.class' -print | sort)
+          test "${#CLASS_FILES[@]}" -gt 0
+          "$D8" --min-api 23 --lib "$ANDROID_JAR" \
+            --output build/new-dex "${CLASS_FILES[@]}"
+          test -s build/new-dex/classes.dex
+
+      - name: Inject diagnostics DEX and native library
+        shell: bash
+        run: |
+          set -euxo pipefail
+          NEXT_DEX="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          indexes = []
+          for p in Path('build/decoded').glob('classes*.dex'):
+              m = re.fullmatch(r'classes(\d*)\.dex', p.name)
+              if m:
+                  indexes.append(int(m.group(1) or '1'))
+          print(max(indexes, default=1) + 1)
+          PY
+          )"
+
+          if [ "$NEXT_DEX" -eq 1 ]; then
+            DEX_NAME=classes.dex
+          else
+            DEX_NAME="classes${NEXT_DEX}.dex"
+          fi
+
+          test ! -e "build/decoded/$DEX_NAME"
+          cp build/new-dex/classes.dex "build/decoded/$DEX_NAME"
+          mkdir -p build/decoded/lib/arm64-v8a
+          cp build/native-output/libfunkyfarm_probe.so build/decoded/lib/arm64-v8a/
+          echo "Injected $DEX_NAME and ARM64 native probe."
+
+      - name: Rebuild, align, and sign test APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          java -jar build/apktool.jar b build/decoded -o build/unsigned.apk
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$BUILD_TOOLS/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+
+          keytool -genkeypair -noprompt -v \
+            -keystore build/test-signing-key.jks \
+            -storepass changeit -keypass changeit \
+            -alias funkyfarmtest \
+            -dname 'CN=Funky Farm Test Build, OU=Testing, O=Local Build' \
+            -keyalg RSA -keysize 2048 -validity 10000
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks build/test-signing-key.jks \
+            --ks-key-alias funkyfarmtest \
+            --ks-pass pass:changeit \
+            --key-pass pass:changeit \
+            --out output/FunkyFarm-Probe.apk \
+            build/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose output/FunkyFarm-Probe.apk
+          unzip -t output/FunkyFarm-Probe.apk >/dev/null
+          unzip -l output/FunkyFarm-Probe.apk | grep -E 'classes[0-9]*\.dex|lib/arm64-v8a/libfunkyfarm_probe\.so'
+          sha256sum output/FunkyFarm-Probe.apk > output/SHA256SUMS.txt
+
+      - name: Upload installable probe APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: FunkyFarm-Probe-APK
+          path: |
+            output/FunkyFarm-Probe.apk
+            output/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload diagnostics when build fails
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: FunkyFarm-Build-Diagnostics
+          path: |
+            build/
+          if-no-files-found: ignore
+          compression-level: 6
+          retention-days: 7
