@@ -1,0 +1,283 @@
+name: Build Funky Farm probe APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install system dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xz-utils unzip zip cmake ninja-build curl wget \
+            python3 build-essential
+
+      - name: Install Android command-line tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          SDK="$ANDROID_HOME"
+          mkdir -p "$SDK/cmdline-tools"
+
+          curl -fL --retry 5 \
+            https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip \
+            -o /tmp/android-cmdline-tools.zip
+
+          mkdir -p /tmp/android-tools
+          unzip -q /tmp/android-cmdline-tools.zip -d /tmp/android-tools
+
+          rm -rf "$SDK/cmdline-tools/latest"
+          mv /tmp/android-tools/cmdline-tools "$SDK/cmdline-tools/latest"
+
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+          test -x "$SDK/build-tools/35.0.0/d8"
+          test -x "$SDK/build-tools/35.0.0/zipalign"
+          test -x "$SDK/build-tools/35.0.0/apksigner"
+          test -f "$SDK/platforms/android-35/android.jar"
+
+      - name: Reassemble and verify the uploaded game APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          for part in game.apk.xz.part00 game.apk.xz.part01 game.apk.xz.part02; do
+            test -s "$part" || {
+              echo "Missing required repository file: $part"
+              exit 1
+            }
+          done
+
+          cat game.apk.xz.part00 game.apk.xz.part01 game.apk.xz.part02 > game.apk.xz
+          xz --test game.apk.xz
+
+          mkdir -p build/input
+          xz --decompress --stdout game.apk.xz > build/input/original.apk
+          unzip -t build/input/original.apk >/dev/null
+          unzip -p build/input/original.apk AndroidManifest.xml >/dev/null
+
+          echo "Original APK reconstructed and archive-verified."
+
+      - name: Unpack patch kit
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          if [ ! -d funky_farm_patchkit ]; then
+            test -s funky_farm_patchkit.zip || {
+              echo "Missing funky_farm_patchkit.zip"
+              exit 1
+            }
+            unzip -o funky_farm_patchkit.zip -d .
+          fi
+
+          test -s funky_farm_patchkit/android/src/main/cpp/funkyfarm_probe.cpp
+          test -s funky_farm_patchkit/android/src/main/java/com/lunatrix/funky_farm/diagnostics/CrashDiagnosticsApplication.java
+
+      - name: Fetch Apktool
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          mkdir -p build
+
+          curl --fail --location --retry 5 \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar \
+            --output build/apktool.jar
+
+          echo '56d59c524fc764263ba8d345754d8daf55b1887818b15cd3b594f555d249e2db  build/apktool.jar' | sha256sum --check
+
+          java -jar build/apktool.jar --version
+
+      - name: Decode APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          java -jar build/apktool.jar d -f -s build/input/original.apk -o build/decoded
+
+          test -f build/decoded/AndroidManifest.xml
+          test -d build/decoded
+
+      - name: Add diagnostics Application to manifest
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          manifest = Path("build/decoded/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+
+          matches = list(re.finditer(r"<application\b[^>]*>", text, flags=re.DOTALL))
+
+          if len(matches) != 1:
+              raise SystemExit(f"Expected one application element, found {len(matches)}")
+
+          match = matches[0]
+          tag = match.group(0)
+
+          wanted = "com.lunatrix.funky_farm.diagnostics.CrashDiagnosticsApplication"
+          current = re.search(r'\bandroid:name\s*=\s*["\']([^"\']+)["\']', tag)
+
+          if current:
+              if current.group(1) != wanted:
+                  raise SystemExit("Unexpected existing Application class.")
+          else:
+              replacement = tag[:-1] + f' android:name="{wanted}">'
+              text = text[:match.start()] + replacement + text[match.end():]
+              manifest.write_text(text, encoding="utf-8")
+
+          print("Diagnostics Application manifest configured.")
+          PY
+
+      - name: Compile ARM64 native probe
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          cmake -S funky_farm_patchkit/android/src/main/cpp \
+            -B build/native \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-23 \
+            -DCMAKE_BUILD_TYPE=Release
+
+          cmake --build build/native --config Release
+
+          test -s build/native/libfunkyfarm_probe.so
+
+      - name: Compile Java diagnostics
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          mkdir -p build/java-classes build/new-dex
+
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          D8="$ANDROID_HOME/build-tools/35.0.0/d8"
+
+          javac -source 8 -target 8 \
+            -classpath "$ANDROID_JAR" \
+            -d build/java-classes \
+            funky_farm_patchkit/android/src/main/java/com/lunatrix/funky_farm/diagnostics/CrashDiagnosticsApplication.java
+
+          mapfile -t CLASS_FILES < <(find build/java-classes -name '*.class' -print | sort)
+
+          test "${#CLASS_FILES[@]}" -gt 0
+
+          "$D8" --min-api 23 --lib "$ANDROID_JAR" \
+            --output build/new-dex "${CLASS_FILES[@]}"
+
+          test -s build/new-dex/classes.dex
+
+      - name: Inject diagnostics
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          for dex in classes.dex classes2.dex classes3.dex; do
+            test -s "build/decoded/$dex"
+          done
+
+          test ! -e build/decoded/classes4.dex
+
+          cp build/new-dex/classes.dex build/decoded/classes4.dex
+
+          mkdir -p build/decoded/lib/arm64-v8a
+
+          cp build/native/libfunkyfarm_probe.so \
+            build/decoded/lib/arm64-v8a/
+
+      - name: Rebuild, align and sign APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          java -jar build/apktool.jar b build/decoded -o build/unsigned.apk
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 \
+            build/unsigned.apk build/aligned.apk
+
+          keytool -genkeypair -v \
+            -keystore build/test-signing-key.jks \
+            -storepass changeit \
+            -keypass changeit \
+            -alias funkyfarmtest \
+            -dname "CN=Funky Farm Test Build" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000
+
+          mkdir -p output
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks build/test-signing-key.jks \
+            --ks-key-alias funkyfarmtest \
+            --ks-pass pass:changeit \
+            --key-pass pass:changeit \
+            --out output/FunkyFarm-Probe.apk \
+            build/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose \
+            output/FunkyFarm-Probe.apk
+
+          unzip -l output/FunkyFarm-Probe.apk | \
+            grep -E 'classes4\.dex|lib/arm64-v8a/libfunkyfarm_probe\.so'
+
+          sha256sum output/FunkyFarm-Probe.apk > output/SHA256SUMS.txt
+
+      - name: Upload installable probe build
+        uses: actions/upload-artifact@v4
+        with:
+          name: FunkyFarm-Probe-APK
+          path: |
+            output/FunkyFarm-Probe.apk
+            output/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
