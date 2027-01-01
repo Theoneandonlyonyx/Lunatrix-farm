@@ -1,0 +1,148 @@
+- name: Automatically find and reconstruct uploaded APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          mkdir -p build/input build/discovery
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import re
+          import zipfile
+          import lzma
+          import shutil
+
+          root = Path(".")
+          excluded = {".git", "build", "output", "funky_farm_patchkit"}
+
+          def commit_time(path):
+              try:
+                  result = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", str(path)],
+                      text=True
+                  ).strip()
+                  return int(result or 0)
+              except Exception:
+                  return 0
+
+          files = [
+              p for p in root.rglob("*")
+              if p.is_file()
+              and not any(part in excluded for part in p.parts)
+              and ".github" not in p.parts
+          ]
+
+          # Prefer the newest directly uploaded APK.
+          apks = [p for p in files if p.suffix.lower() == ".apk"]
+
+          if apks:
+              source = max(apks, key=commit_time)
+              print(f"Using uploaded APK: {source}")
+              shutil.copy2(source, "build/input/original.apk")
+
+          else:
+              # Look for complete XZ archives, regardless of filename.
+              xz_files = [
+                  p for p in files
+                  if p.suffix.lower() == ".xz"
+                  and not re.search(r"\.part\d+$", p.name, re.I)
+              ]
+
+              if xz_files:
+                  source = max(xz_files, key=commit_time)
+                  print(f"Using XZ archive: {source}")
+                  with lzma.open(source, "rb") as src:
+                      with open("build/input/original.apk", "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+
+              else:
+                  # Discover numbered split archives with arbitrary prefixes.
+                  groups = {}
+
+                  for p in files:
+                      match = re.match(r"^(.*)\.part(\d+)$", p.name, re.I)
+                      if match:
+                          prefix = (str(p.parent), match.group(1))
+                          groups.setdefault(prefix, []).append(
+                              (int(match.group(2)), p)
+                          )
+
+                  if groups:
+                      groups = {
+                          key: sorted(parts)
+                          for key, parts in groups.items()
+                      }
+
+                      key, parts = max(
+                          groups.items(),
+                          key=lambda item: max(
+                              commit_time(p) for _, p in item[1]
+                          )
+                      )
+
+                      numbers = [n for n, _ in parts]
+                      if numbers != list(range(numbers[0], numbers[-1] + 1)):
+                          raise SystemExit("Split archive has missing parts.")
+
+                      print(f"Reassembling split archive: {key}")
+
+                      archive = Path("build/discovery/uploaded.xz")
+                      with archive.open("wb") as out:
+                          for _, part in parts:
+                              print(f"Adding {part}")
+                              with part.open("rb") as src:
+                                  shutil.copyfileobj(src, out)
+
+                      with lzma.open(archive, "rb") as src:
+                          with open("build/input/original.apk", "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+
+                  else:
+                      # Last fallback: ZIP containing an APK.
+                      archives = [
+                          p for p in files
+                          if zipfile.is_zipfile(p)
+                      ]
+
+                      candidates = []
+
+                      for archive in archives:
+                          try:
+                              with zipfile.ZipFile(archive) as z:
+                                  for name in z.namelist():
+                                      if name.lower().endswith(".apk"):
+                                          candidates.append(
+                                              (commit_time(archive), archive, name)
+                                          )
+                          except Exception:
+                              pass
+
+                      if not candidates:
+                          raise SystemExit(
+                              "No APK, XZ archive, split XZ archive, "
+                              "or ZIP containing an APK was found."
+                          )
+
+                      _, archive, member = max(candidates)
+                      print(f"Extracting {member} from {archive}")
+
+                      with zipfile.ZipFile(archive) as z:
+                          with z.open(member) as src:
+                              with open("build/input/original.apk", "wb") as dst:
+                                  shutil.copyfileobj(src, dst)
+
+          apk = Path("build/input/original.apk")
+
+          if not apk.exists() or apk.stat().st_size == 0:
+              raise SystemExit("Reconstructed APK is empty.")
+
+          if apk.read_bytes()[:2] != b"PK":
+              raise SystemExit("Selected upload did not produce an APK.")
+
+          print(f"Selected APK size: {apk.stat().st_size:,} bytes")
+          print("APK discovery and reconstruction complete.")
+          PY
+
+          unzip -t build/input/original.apk
+          echo "Original APK verified."
